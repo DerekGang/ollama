@@ -581,7 +581,7 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
-	var fitContext, hasRoom, canSpread bool
+	var fitContext, canSpread bool
 	var minFitCtx int
 
 	if llama == nil {
@@ -597,7 +597,10 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 			}
 
 			maxNumCtx := s.maxNumCtx[schedulerModelKey(req.model)]
-			fitContext = completion && req.numCtxAuto && maxNumCtx == 0 && req.opts.NumGPU != 0 && !explicitPartialGPUOffload(req.opts, f)
+			// Some decision models read the whole prompt in one batch, which is sized
+			// before llama-server picks the context, so these keep a fixed one.
+			decision := f.KV().String("decision.type") != ""
+			fitContext = !decision && req.numCtxAuto && maxNumCtx == 0 && req.opts.NumGPU != 0 && !explicitPartialGPUOffload(req.opts, f)
 			if fitContext {
 				minFitCtx = req.minFitContext()
 				req.opts.NumCtx = minFitCtx
@@ -608,7 +611,7 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 			modelSize := modelFileSize(req.model.modelPaths()...)
 			loadGpus, launchOpts, canSpread = selectLlamaServerPlacement(systemInfo, gpus, modelSize, tryOneGPU, req.opts)
 			canSpread = canSpread && !explicitPartialGPUOffload(req.opts, f)
-			hasRoom = hasRoomFor(modelSize, availableMemory(systemInfo, loadGpus...))
+			hasRoom := hasRoomFor(modelSize, availableMemory(systemInfo, loadGpus...))
 			if completion && req.numBatchAuto {
 				launchOpts.NumBatch = 0 // llama-server's default
 			}
@@ -666,9 +669,6 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 		req.loadGPUs = loadGpus
 		mustFit = requireFull && (len(loadGpus) > 0 || fitContext) && !explicitPartialGPUOffload(launchOpts, f) &&
 			s.findRunnerToUnload(loadGpus...) != nil
-		if fitContext && (hasRoom || len(loadGpus) == 0) && s.onlySmallModelsLoaded(systemInfo, loadGpus) {
-			mustFit = false
-		}
 	}
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, mustFit || canSpread)
@@ -893,9 +893,8 @@ func reserveRAM(config *llm.LlamaServerConfig, systemInfo ml.SystemInfo, gpus []
 	return gpus
 }
 
-// loadedMemory returns how much memory the loaded models use on these GPUs, or in
-// all if none are given.
-func (s *Scheduler) loadedMemory(gpus ...ml.DeviceInfo) (used uint64) {
+// loadedMemory returns how much memory the loaded models use on this GPU.
+func (s *Scheduler) loadedMemory(gpu ml.DeviceInfo) (used uint64) {
 	s.loadedMu.Lock()
 	runners := slices.Collect(maps.Values(s.loaded))
 	s.loadedMu.Unlock()
@@ -903,30 +902,11 @@ func (s *Scheduler) loadedMemory(gpus ...ml.DeviceInfo) (used uint64) {
 	for _, r := range runners {
 		r.refMu.Lock()
 		if r.llama != nil {
-			if len(gpus) == 0 {
-				used += r.totalSize
-			}
-			for _, gpu := range gpus {
-				used += r.llama.VRAMByGPU(gpu.DeviceID)
-			}
+			used += r.llama.VRAMByGPU(gpu.DeviceID)
 		}
 		r.refMu.Unlock()
 	}
 	return used
-}
-
-// onlySmallModelsLoaded reports whether the loaded models use less than a tenth of
-// the memory on these GPUs, or of the RAM without one. A longer context isn't worth
-// unloading them: a model for embeddings, for example, is soon needed again.
-func (s *Scheduler) onlySmallModelsLoaded(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) bool {
-	memory := systemInfo.TotalMemory
-	if len(gpus) > 0 {
-		memory = 0
-		for _, gpu := range gpus {
-			memory += gpu.TotalMemory
-		}
-	}
-	return s.loadedMemory(gpus...) < memory/10
 }
 
 // availableMemory returns how much memory is free on these GPUs. A GPU that shares

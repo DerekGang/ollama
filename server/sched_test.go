@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"runtime"
 	"strconv"
@@ -1443,8 +1444,7 @@ func TestSchedLlamaServerEvictsWhenVRAMInsufficient(t *testing.T) {
 	}{
 		{"same GPU", "0", 12 << 30, 10 << 30, true},
 		{"other GPU", "1", 12 << 30, 10 << 30, false},
-		{"small model", "0", 1 << 30, 10 << 30, false},
-		{"small model but little room", "0", 1 << 30, 1 << 30, true},
+		{"small model on the same GPU", "0", 1 << 30, 10 << 30, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := InitScheduler(t.Context())
@@ -2028,6 +2028,35 @@ func TestSchedLoadNonOOMWithOtherModelsFailsFast(t *testing.T) {
 	}
 }
 
+func TestSchedFitsContextByModelType(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		kv      gguftest.KV
+		wantFit bool
+	}{
+		{"text", nil, true},
+		{"embeddings", gguftest.KV{"llama.pooling_type": uint32(1)}, true},
+		{"decisions", gguftest.KV{"llama.decision.type": "clef"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			kv := gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(32768), "llama.block_count": uint32(1)}
+			maps.Copy(kv, tt.kv)
+			path, _ := createBinFile(t, kv, nil)
+			s := InitScheduler(t.Context())
+			scenario := newScenarioRequestWithContext(t, t.Context(), "model", format.GigaByte, nil, nil, 32768)
+			scenario.req.model.ModelPath = path
+			scenario.req.numCtxAuto = true
+			var got llm.LlamaServerConfig
+			s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+				got = config
+				return scenario.srv, nil
+			}
+			require.False(t, s.load(scenario.req, getSystemInfoFn(), getGpuFn(t.Context(), nil), false))
+			require.Equal(t, tt.wantFit, got.FitContext)
+		})
+	}
+}
+
 func TestSchedToolsNeedLargerContext(t *testing.T) {
 	m := &Model{ModelPath: "/tmp/model.gguf"}
 	for _, tt := range []struct {
@@ -2064,7 +2093,6 @@ func TestSchedFitsContextToRAMWithoutGPU(t *testing.T) {
 		{"half the RAM", 0, 7 << 30, 4 << 30, false},
 		{"other apps use most of it", 0, 3 << 30, 3<<30 - 1<<30 - (8<<30)/20, false},
 		{"unloads another model first", 2 << 30, 5 << 30, 5<<30 - 1<<30 - (8<<30)/20, true},
-		{"keeps a small model", 200 << 20, 7 << 30, 4 << 30, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := InitScheduler(t.Context())

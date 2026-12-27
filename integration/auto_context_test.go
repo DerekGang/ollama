@@ -81,19 +81,17 @@ func autoContextReply(ctx context.Context, client *api.Client, req api.ChatReque
 	return last, err
 }
 
-// findRunning returns a loaded model, and the sizes of the others.
-func findRunning(ctx context.Context, t *testing.T, client *api.Client, model string) (found *api.ProcessModelResponse, others map[string]int64) {
+func findRunning(ctx context.Context, t *testing.T, client *api.Client, model string) (found *api.ProcessModelResponse, others []string) {
 	t.Helper()
 	running, err := client.ListRunning(ctx)
 	if err != nil {
 		t.Fatalf("failed to list running models: %s", err)
 	}
-	others = map[string]int64{}
 	for _, m := range running.Models {
 		if sameModelName(m.Name, model) {
 			found = &m
 		} else {
-			others[m.Name] = m.Size
+			others = append(others, m.Name)
 		}
 	}
 	return found, others
@@ -147,11 +145,8 @@ func checkAutoContext(ctx context.Context, t *testing.T, client *api.Client, req
 	if m.SizeVRAM > 0 && m.SizeVRAM < m.Size*9/10 && m.ContextLength > minimum {
 		t.Errorf("%s: a context of %d moved layers to the CPU, %d of %d bytes are on the GPU", req.Model, m.ContextLength, m.SizeVRAM, m.Size)
 	}
-	for name, size := range others {
-		// Only a small model can stay loaded if that shortens the context.
-		if m.ContextLength < limit && size > m.Size/4 {
-			t.Errorf("%s: loaded beside %s with a context of %d, want %d", req.Model, name, m.ContextLength, limit)
-		}
+	if len(others) > 0 && m.ContextLength < limit {
+		t.Errorf("%s: loaded beside %v with a context of %d, want %d", req.Model, others, m.ContextLength, limit)
 	}
 	return m.ContextLength
 }
@@ -224,17 +219,31 @@ func runAutoContextSharing(t *testing.T) {
 	}
 }
 
-// Embeddings and chat take turns in many apps, so a small embedding model stays loaded.
+// Apps that take turns between embeddings and chat reload both models each time if
+// the chat model's full context doesn't fit. Setting a context length avoids that.
 func runAutoContextEmbed(t *testing.T) {
 	chatModel, embedModel := "llama3.2", "all-minilm"
 	ctx, client := autoContextClient(t, chatModel, embedModel)
-	for range 3 {
-		if _, err := client.Embed(ctx, &api.EmbedRequest{Model: embedModel, Input: "The sky is blue."}); err != nil {
+	embed := func(options map[string]any) {
+		t.Helper()
+		if _, err := client.Embed(ctx, &api.EmbedRequest{Model: embedModel, Input: "The sky is blue.", Options: options}); err != nil {
 			t.Fatalf("%s: %s", embedModel, err)
 		}
+	}
+	for range 2 {
+		embed(nil)
 		checkAutoContext(ctx, t, client, autoContextRequest(chatModel))
+	}
+
+	req := autoContextRequest(chatModel)
+	req.Options = map[string]any{"num_ctx": 4096}
+	for range 2 {
+		embed(req.Options)
+		if _, err := autoContextReply(ctx, client, req, func() {}); err != nil {
+			t.Fatalf("%s: %s", chatModel, err)
+		}
 		if _, others := findRunning(ctx, t, client, chatModel); len(others) != 1 {
-			t.Errorf("loaded beside %s: %v, want %s", chatModel, others, embedModel)
+			t.Errorf("loaded beside %s with a context of 4096: %v, want %s", chatModel, others, embedModel)
 		}
 	}
 }
