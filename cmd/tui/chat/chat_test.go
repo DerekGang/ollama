@@ -494,6 +494,22 @@ func TestApprovalPagingAndBatchScopes(t *testing.T) {
 	}
 }
 
+func TestLoadedConversationTakesContext(t *testing.T) {
+	m := chatModel{state: State{SessionState: SessionState{Model: "qwen4", Context: 10000}}, layout: newLayout(80, 24)}
+	long := strings.Repeat("word ", 2000)
+	m.loadTranscript([]api.Message{{Role: "user", Content: long}, {Role: "assistant", Content: long}, {Role: "user", Content: "next"}})
+	if m.sent[0].tokens != 0 || m.sent[1].tokens == 0 || m.transcript.tokens <= m.sent[1].tokens {
+		t.Fatalf("before each message: %d, %d, in all %d", m.sent[0].tokens, m.sent[1].tokens, m.transcript.tokens)
+	}
+	if got := m.footer(60); strings.Contains(got, " 0%") {
+		t.Fatalf("loaded conversation takes no room: %q", got)
+	}
+	m.loadTranscript(nil)
+	if got := m.footer(60); !strings.Contains(got, " 0%") {
+		t.Fatalf("empty conversation takes room: %q", got)
+	}
+}
+
 func TestToggleThinkingAfterLoad(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 24)}
 	m.transcript.size = m.layout
@@ -873,7 +889,10 @@ func TestFooter(t *testing.T) {
 		{SessionState{Model: "kimi:cloud", DefaultEffort: "max", ThinkingEffort: "low", Reviewer: "r"}, agent.ApprovalModeAuto, 0, "Stopping…", "auto   Stopping…", "kimi cloud low"},
 		{SessionState{Model: "qwen4", ReviewerPending: true}, agent.ApprovalModeAuto, 0, "", "auto", "qwen4"},
 		{SessionState{Model: "qwen4"}, agent.ApprovalModeAuto, 0, "", "ask", "qwen4"},
-		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeFull, 750, "", "full", "context 75% full   qwen4"},
+		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeFull, 750, "", "full", "qwen4  75%"},
+		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeReview, 0, "", "ask", "qwen4   0%"},
+		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeReview, 4000, "", "ask", "qwen4 100%"},
+		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeReview, 30, strings.Repeat("n", 40), "ask   " + strings.Repeat("n", 40), "qwen4"},
 	} {
 		tc.state.Permissions = &agent.ApprovalState{}
 		tc.state.Permissions.SetMode(tc.mode)

@@ -524,7 +524,7 @@ func (m *chatModel) header() block {
 }
 
 // footer sits under the prompt: how much Ollama may do on its own, with any
-// notice, and the model at the other edge.
+// notice, and at the other edge the model and how full its context is.
 func (m *chatModel) footer(width int) string {
 	s := m.state
 	name := tui.TerminalText(s.Model)
@@ -547,11 +547,9 @@ func (m *chatModel) footer(width int) string {
 	default:
 		name += " " + effort
 	}
-	right := gray.Render(name)
-	if s.Context > 0 {
-		if percent := 100 * m.transcript.tokens / s.Context; percent >= 70 {
-			right = gray.Render(fmt.Sprintf("context %d%% full", percent)) + "   " + right
-		}
+	full := ""
+	if s.Context > 0 { // As wide at 5% as at 100%, so the model never moves.
+		full = fmt.Sprintf(" %3d%%", min(100, 100*m.transcript.tokens/s.Context))
 	}
 	var left []string
 	if s.Permissions != nil {
@@ -569,9 +567,14 @@ func (m *chatModel) footer(width int) string {
 		left = append(left, gray.Render(tui.TerminalText(m.notice)))
 	}
 	line := strings.Repeat(" ", gutter) + strings.Join(left, "   ")
-	if room := width - lipgloss.Width(line) - 3; m.notice == "" || lipgloss.Width(right) <= room {
-		right = ansi.Truncate(right, max(0, room), "…")
-		return line + bottom(right, width-lipgloss.Width(line))
+	room := width - lipgloss.Width(line) - 3
+	if m.notice != "" && lipgloss.Width(name+full) > room {
+		full = "" // The model matters more.
+	}
+	if m.notice == "" || lipgloss.Width(name) <= room {
+		name = ansi.Truncate(name, max(0, room-len(full)), "…")
+		right := ansi.Truncate(name+full, max(0, room), "…")
+		return line + bottom(gray.Render(right), width-lipgloss.Width(line))
 	}
 	return ansi.Truncate(line, width, "…") // The notice needs the room.
 }
