@@ -597,10 +597,7 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 			}
 
 			maxNumCtx := s.maxNumCtx[schedulerModelKey(req.model)]
-			// Some decision models read the whole prompt in one batch, which is sized
-			// before llama-server picks the context, so these keep a fixed one.
-			decision := f.KV().String("decision.type") != ""
-			fitContext = !decision && req.numCtxAuto && maxNumCtx == 0 && req.opts.NumGPU != 0 && !explicitPartialGPUOffload(req.opts, f)
+			fitContext = req.numCtxAuto && maxNumCtx == 0 && req.opts.NumGPU != 0 && !explicitPartialGPUOffload(req.opts, f)
 			if fitContext {
 				minFitCtx = req.minFitContext()
 				req.opts.NumCtx = minFitCtx

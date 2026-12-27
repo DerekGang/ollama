@@ -102,9 +102,9 @@ func LlamaServerBatch(f *gguf.Model, opts api.Options) int {
 		return opts.NumBatch
 	}
 	// These decision heads read the whole prompt without a KV cache, so the
-	// physical batch must hold the entire effective context.
+	// batch must hold any prompt. llama-server lowers it to the context it loads.
 	if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 {
-		return min(opts.NumCtx, trainCtx)
+		return trainCtx
 	}
 	return opts.NumCtx
 }

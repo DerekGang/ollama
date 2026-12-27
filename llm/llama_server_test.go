@@ -2134,8 +2134,7 @@ func TestLlamaServerBatch(t *testing.T) {
 	}{
 		{"generation", 0, 8192, 8192, 1024, 1024},
 		{"generation uses llama-server's default", 0, 8192, 8192, 0, 0},
-		{"decision uses requested context", 4, 32768, 8192, 512, 8192},
-		{"decision caps at trained context", 4, 1024, 8192, 512, 1024},
+		{"decision holds any prompt", 4, 32768, 4096, 512, 32768},
 		{"decision without trained context", 4, 0, 8192, 512, 8192},
 	}
 	for _, tt := range tests {

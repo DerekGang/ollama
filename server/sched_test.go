@@ -2030,13 +2030,12 @@ func TestSchedLoadNonOOMWithOtherModelsFailsFast(t *testing.T) {
 
 func TestSchedFitsContextByModelType(t *testing.T) {
 	for _, tt := range []struct {
-		name    string
-		kv      gguftest.KV
-		wantFit bool
+		name string
+		kv   gguftest.KV
 	}{
-		{"text", nil, true},
-		{"embeddings", gguftest.KV{"llama.pooling_type": uint32(1)}, true},
-		{"decisions", gguftest.KV{"llama.decision.type": "clef"}, false},
+		{"text", nil},
+		{"embeddings", gguftest.KV{"llama.pooling_type": uint32(1)}},
+		{"decisions", gguftest.KV{"llama.decision.type": "clef"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			kv := gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(32768), "llama.block_count": uint32(1)}
@@ -2052,7 +2051,7 @@ func TestSchedFitsContextByModelType(t *testing.T) {
 				return scenario.srv, nil
 			}
 			require.False(t, s.load(scenario.req, getSystemInfoFn(), getGpuFn(t.Context(), nil), false))
-			require.Equal(t, tt.wantFit, got.FitContext)
+			require.True(t, got.FitContext)
 		})
 	}
 }
