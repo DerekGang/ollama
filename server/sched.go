@@ -632,7 +632,11 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 				}
 			}
 		} else {
-			llama, err = mlxrunner.NewClient(req.model.ShortName, req.opts.NumCtx, req.numCtxAuto)
+			numCtx := req.opts.NumCtx
+			if req.numCtxAuto {
+				numCtx = 0 // report what fits
+			}
+			llama, err = mlxrunner.NewClient(req.model.ShortName, numCtx)
 		}
 		if err != nil {
 			slog.Warn("failed to create server", "model", req.model.ShortName, "error", err)

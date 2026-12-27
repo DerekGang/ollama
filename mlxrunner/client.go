@@ -40,9 +40,8 @@ import (
 type Client struct {
 	port                int
 	modelName           string
+	numCtx              int // context the user asked for, or 0
 	contextLength       atomic.Int64
-	softContextLength   int // recommended limit to avoid poor performance
-	numCtxAuto          bool
 	memory              atomic.Uint64
 	embeddingDimensions atomic.Value // []int
 	done                chan struct{}
@@ -59,19 +58,19 @@ var runnerShutdownTimeout = 5 * time.Second
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
 
-// NewClient prepares a new MLX runner client for LLM models.
+// NewClient prepares a new MLX runner client for LLM models. With a numCtx of 0,
+// it reports the longest context that fits in memory.
 // The subprocess is not started until Load() is called.
-func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Client, error) {
+func NewClient(modelName string, numCtx int) (*Client, error) {
 	if err := CheckRuntime(); err != nil {
 		return nil, err
 	}
 
 	c := &Client{
-		modelName:         modelName,
-		softContextLength: softContextLength,
-		numCtxAuto:        numCtxAuto,
-		done:              make(chan struct{}),
-		client:            http.DefaultClient,
+		modelName: modelName,
+		numCtx:    numCtx,
+		done:      make(chan struct{}),
+		client:    http.DefaultClient,
 	}
 
 	modelManifest, err := manifest.ParseNamedManifest(model.ParseName(modelName))
@@ -350,22 +349,6 @@ func (c *Client) ContextLength() int {
 	return int(c.contextLength.Load())
 }
 
-func (c *Client) reportedContextLength(modelContextLength int) int {
-	if c.softContextLength > 0 && (modelContextLength == 0 || c.softContextLength < modelContextLength) {
-		return c.softContextLength
-	}
-	return modelContextLength
-}
-
-func (c *Client) parallelContextHint() int {
-	// The VRAM-tier default is a soft limit. Only an explicitly configured
-	// context should reduce the per-slot memory projection.
-	if c.numCtxAuto {
-		return 0
-	}
-	return c.softContextLength
-}
-
 // Detokenize implements llm.LlamaServer.
 func (c *Client) Detokenize(ctx context.Context, tokens []int) (string, error) {
 	ids32 := make([]int32, len(tokens))
@@ -509,7 +492,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	}
 
 	// Spawn subprocess: ollama runner --model <name> --port <port>
-	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()), "--parent-pipe")
+	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.numCtx), "--parent-pipe")
 	cmd.Env = os.Environ()
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {
@@ -671,7 +654,7 @@ func (c *Client) Ping(ctx context.Context) error {
 		return err
 	}
 
-	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength)))
+	c.contextLength.Store(int64(status.ContextLength))
 	c.memory.Store(status.Memory)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 

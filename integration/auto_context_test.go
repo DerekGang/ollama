@@ -125,13 +125,10 @@ func checkAutoContext(ctx context.Context, t *testing.T, client *api.Client, req
 	if m == nil {
 		t.Fatalf("%s isn't loaded after a reply, running: %v", req.Model, others)
 	}
-	if m.Runner == "mlx" {
-		t.Skip("MLX grows its context instead of picking one")
-	}
 
 	limit := maxContextLength(ctx, t, client, req.Model)
 	minimum := min(minAutoContext, limit)
-	if len(req.Tools) > 0 {
+	if len(req.Tools) > 0 || m.Runner == "mlx" {
 		minimum = min(minAutoContextTools, limit)
 	}
 	slog.Info("loaded", "model", m.Name, "context", m.ContextLength, "max", limit, "minimum", minimum, "vram", m.SizeVRAM, "size", m.Size, "others", others, "load", resp.LoadDuration)
@@ -141,6 +138,9 @@ func checkAutoContext(ctx context.Context, t *testing.T, client *api.Client, req
 	}
 	if before != nil && before.ContextLength == m.ContextLength {
 		return m.ContextLength // already loaded
+	}
+	if m.Runner == "mlx" {
+		return m.ContextLength // only a hint, so other models can stay loaded
 	}
 	if m.SizeVRAM > 0 && m.SizeVRAM < m.Size*9/10 && m.ContextLength > minimum {
 		t.Errorf("%s: a context of %d moved layers to the CPU, %d of %d bytes are on the GPU", req.Model, m.ContextLength, m.SizeVRAM, m.Size)

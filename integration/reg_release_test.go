@@ -136,6 +136,7 @@ func init() {
 		integrationTestCase("thinking-suppressed", smol, runThinkingSuppressed),
 	)
 	registerStructuredOutputCases()
+	registerModelIntegrationCases("auto-context", testModels(releaseParallelMLXModels), runAutoContext)
 	registerModelIntegrationCases("concurrent-chat", testModels(releaseParallelMLXModels), runConcurrentChat)
 	registerModelIntegrationCases("parallel-chat-history", testModels(releaseParallelMLXModels), runParallelChatWithHistory)
 	registerModelIntegrationCases("mlx-batching", testModels(releaseParallelMLXModels), runMLXBatching)
