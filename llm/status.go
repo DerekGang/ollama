@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -18,7 +19,14 @@ type StatusWriter struct {
 	// it with the count when it started, so parallel requests can't hide each
 	// other's.
 	outOfMemory atomic.Int64
+
+	// gpuFailed is set when a GPU command runs out of memory on a Mac. Every
+	// later request to that process fails too, so it stays set.
+	gpuFailed atomic.Bool
 }
+
+// metalOutOfMemory is logged when a GPU command runs out of memory on a Mac.
+const metalOutOfMemory = "kIOGPUCommandBufferCallbackErrorOutOfMemory"
 
 const maxCapturedErrorBytes = 8 * 1024
 
@@ -38,15 +46,12 @@ func (w *StatusWriter) LastError() string {
 	return ""
 }
 
-// TakeLastError returns the last error and clears it.
-func (w *StatusWriter) TakeLastError() string {
-	if w == nil {
-		return ""
+// GPUError returns an error once the GPU has failed for good.
+func (w *StatusWriter) GPUError() error {
+	if w == nil || !w.gpuFailed.Load() {
+		return nil
 	}
-	if v := w.lastErrMsg.Swap(""); v != nil {
-		return v.(string)
-	}
-	return ""
+	return errors.New("the GPU ran out of memory: " + metalOutOfMemory)
 }
 
 func (w *StatusWriter) OutOfMemoryCount() int64 {
@@ -190,6 +195,9 @@ func (w *StatusWriter) Write(b []byte) (int, error) {
 		}
 		if IsOutOfMemoryMessage(line) {
 			w.outOfMemory.Add(1)
+		}
+		if strings.Contains(line, metalOutOfMemory) {
+			w.gpuFailed.Store(true)
 		}
 	}
 

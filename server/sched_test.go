@@ -166,8 +166,21 @@ func TestSchedLoad(t *testing.T) {
 		{Name: "output.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
 	})
 
+	// llama-server is ready once Load returns, so there is nothing to wait for.
 	req.model.ModelPath = modelPath2
 	server.waitResp = errors.New("wait failure")
+	s.load(req, systemInfo, gpus, false)
+	select {
+	case err := <-req.errCh:
+		require.NoError(t, err)
+	case resp := <-req.successCh:
+		require.Equal(t, uint(1), resp.refCount)
+	}
+
+	// MLX keeps loading after that.
+	req.model = &Model{ShortName: "mlx", Config: model.ConfigV2{ModelFormat: "safetensors"}}
+	server.modelPath = "mlx"
+	s.activeLoading = server
 	s.load(req, systemInfo, gpus, false)
 	select {
 	case err := <-req.errCh:
@@ -176,7 +189,7 @@ func TestSchedLoad(t *testing.T) {
 		t.Fatalf("unexpected success %v", resp)
 	}
 	s.loadedMu.Lock()
-	runner := s.loaded[modelPath2]
+	runner := s.loaded[schedulerModelKey(req.model)]
 	s.loadedMu.Unlock()
 	require.NotNil(t, runner)
 	require.Equal(t, uint(0), runner.refCount)

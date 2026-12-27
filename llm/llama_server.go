@@ -88,10 +88,6 @@ const (
 	defaultFitTargetMiB  = 1024 // what llama-server leaves free unless told otherwise
 	bytesPerMiB          = 1 << 20
 
-	// metalOutOfMemory is logged when a GPU command runs out of memory. Every
-	// later request to that llama-server fails too.
-	metalOutOfMemory = "kIOGPUCommandBufferCallbackErrorOutOfMemory"
-
 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
 	mmprojOffloadHeadroom = 1 << 30
 )
@@ -1286,6 +1282,12 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		}
 	}
 
+	// The warmup run can be the first to need all the memory, and its error can
+	// reach the logs after llama-server reports that it's ready.
+	if err := s.status.GPUError(); err != nil {
+		return nil, fmt.Errorf("llama-server reported out-of-memory during startup: %w", err)
+	}
+
 	// Verify that buffer size parsing captured GPU allocations.
 	// If parsing failed (e.g., llama-server log format changed), warn so the
 	// issue is visible in logs when users report problems.
@@ -1385,6 +1387,9 @@ func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	s.vramByDevice = nil
 	s.systemFreeAtLoad = make(map[string]uint64)
 	s.status.SetLastError("")
+	if s.status != nil {
+		s.status.gpuFailed.Store(false)
+	}
 	return &memoryParsingWriter{inner: s.status, runner: s}
 }
 
@@ -1443,6 +1448,9 @@ func (s *llamaServerRunner) lastLoadActivity() time.Time {
 // getServerStatus checks llama-server's /health endpoint.
 // llama-server returns {"status":"ok"}, {"status":"loading model"}, or {"status":"error"}.
 func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, error) {
+	if err := s.status.GPUError(); err != nil {
+		return ServerStatusError, err
+	}
 	if s.cmd.ProcessState != nil {
 		msg := s.lastErrMsg()
 		if s.cmd.ProcessState.ExitCode() == -1 {
@@ -1614,10 +1622,7 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 
 		switch status {
 		case ServerStatusReady:
-			// The warmup run can be the first to need all the memory.
-			if msg := s.status.TakeLastError(); strings.Contains(msg, metalOutOfMemory) {
-				return fmt.Errorf("llama-server reported out-of-memory during startup: %s", msg)
-			}
+			s.status.SetLastError("")
 			slog.Info(fmt.Sprintf("llama-server started in %0.2f seconds", time.Since(s.loadStart).Seconds()))
 			return nil
 		case ServerStatusError:
@@ -2173,7 +2178,7 @@ func (s *llamaServerRunner) streamEventError(operation string, event []byte, oom
 	}
 	// llama-server only reports that the request failed. On a Mac, that can be
 	// because an earlier one ran out of memory.
-	if s.status.OutOfMemoryCount() > oomCount || strings.Contains(s.lastErrMsg(), metalOutOfMemory) {
+	if s.status.OutOfMemoryCount() > oomCount || s.status.GPUError() != nil {
 		msg = "out of memory: " + msg
 	}
 	return fmt.Errorf("llama-server %s error: %s", operation, msg)

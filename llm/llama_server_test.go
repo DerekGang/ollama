@@ -1168,28 +1168,66 @@ func TestLlamaServerWaitUntilRunningUsesStatusWhenDoneErrIsNil(t *testing.T) {
 	}
 }
 
-func TestLlamaServerWaitUntilRunningOOMWhenReady(t *testing.T) {
+func TestLoadGPUOutOfMemory(t *testing.T) {
+	const gpuError = "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)\n"
+	for _, tt := range []struct {
+		name    string
+		before  string // logged before llama-server is ready
+		late    string // logged after that, while Load finishes
+		wantOOM bool
+	}{
+		{"during the warmup", gpuError, "", true},
+		{"just after it's ready", "", gpuError, true},
+		{"CPU memory it can do without", "ggml_cuda_host_malloc: failed to allocate 1024.00 MiB of pinned memory\n", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			status := NewStatusWriter(io.Discard)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/props" {
+					fmt.Fprint(status, tt.late)
+				}
+				fmt.Fprint(w, `{"status":"ok","default_generation_settings":{"n_ctx":58368}}`)
+			}))
+			defer srv.Close()
+			fmt.Fprint(status, tt.before)
+
+			s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd(), status: status}
+			s.launch.config.FitContext = true
+			if _, err := s.Load(t.Context(), ml.SystemInfo{}, nil, false); IsOutOfMemory(err) != tt.wantOOM {
+				t.Fatalf("got error %v, want out of memory: %t", err, tt.wantOOM)
+			}
+			if !tt.wantOOM && status.LastError() != "" {
+				t.Errorf("startup error was not cleared: %s", status.LastError())
+			}
+		})
+	}
+}
+
+func TestGPUOutOfMemoryFailsLaterRequests(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"status":"ok"}`)
 	}))
 	defer srv.Close()
 
-	for _, tt := range []struct {
-		msg     string
-		wantOOM bool
-	}{
-		{"error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)", true},
-		{"ggml_cuda_host_malloc: failed to allocate 1024.00 MiB of pinned memory", false},
-	} {
-		status := &StatusWriter{}
-		status.SetLastError(tt.msg)
-		runner := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd(), status: status}
-		if err := runner.WaitUntilRunning(t.Context()); IsOutOfMemory(err) != tt.wantOOM {
-			t.Errorf("%q: got error %v, want out of memory: %t", tt.msg, err, tt.wantOOM)
+	status := NewStatusWriter(io.Discard)
+	s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd(), status: status, sem: semaphore.NewWeighted(1), metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(4096)})}
+	if err := s.Ping(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	fmt.Fprintln(status, "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
+	fmt.Fprintln(status, "error: something else")
+	status.SetLastError("")
+	for range 2 {
+		opts := api.DefaultOptions()
+		if err := s.Completion(t.Context(), CompletionRequest{Prompt: "hi", Options: &opts}, func(CompletionResponse) {}); !IsOutOfMemory(err) {
+			t.Fatalf("got error %v, want out of memory", err)
 		}
-		if !tt.wantOOM && status.LastError() != "" {
-			t.Errorf("%q: startup status was not cleared", tt.msg)
-		}
+	}
+
+	s.newLoadWriter()
+	if err := s.Ping(t.Context()); err != nil {
+		t.Fatalf("a new process kept the old one's error: %v", err)
 	}
 }
 

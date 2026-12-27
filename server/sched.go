@@ -800,8 +800,11 @@ iGPUScan:
 
 	go func() {
 		defer runner.refMu.Unlock()
-		if err = llama.WaitUntilRunning(req.ctx); err != nil {
-			slog.Error("error loading llama server", "error", err)
+		if req.model.IsMLX() {
+			err = llama.WaitUntilRunning(req.ctx)
+		}
+		if err != nil {
+			slog.Error("error loading MLX runner", "error", err)
 			req.errCh <- err
 			slog.Debug("triggering expiration for failed load", "runner", runner)
 			s.expiredCh <- runner
