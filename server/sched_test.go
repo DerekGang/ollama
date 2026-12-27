@@ -1892,11 +1892,19 @@ func TestDisableMmapForHostPressure(t *testing.T) {
 func TestSchedLoadOOM(t *testing.T) {
 	loadCrash := errors.New("cudaMalloc failed: out of memory")
 	gpu := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 24 << 30, FreeMemory: 20 << 30}
-	for auto, want := range map[bool][]string{
-		true:  {"fit", "fit", "fit", "65536", "32768", "16384", "8192", "4096"},
-		false: {"65536", "65536", "65536"},
+	// Each failure unloads one model, then each one leaves twice as much memory free.
+	fit := []string{"leave 1 GiB", "leave 1 GiB", "leave 1 GiB", "leave 2 GiB", "leave 4 GiB", "leave 8 GiB", "leave 16 GiB"}
+	for _, tt := range []struct {
+		name string
+		gpus []ml.DeviceInfo
+		auto bool
+		want []string
+	}{
+		{"automatic", []ml.DeviceInfo{gpu}, true, fit},
+		{"automatic, no GPU", nil, true, fit},
+		{"explicit", []ml.DeviceInfo{gpu}, false, []string{"65536", "65536", "65536"}},
 	} {
-		t.Run(fmt.Sprintf("automatic=%t", auto), func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			s := InitScheduler(t.Context())
 			for _, name := range []string{"a", "b"} {
 				s.loaded[name] = &runnerRef{modelKey: name, llama: &mockLlm{modelPath: name}, gpus: []ml.DeviceID{gpu.DeviceID}}
@@ -1904,36 +1912,43 @@ func TestSchedLoadOOM(t *testing.T) {
 			scenario := newScenarioRequestWithContext(t, t.Context(), "model", format.GigaByte, nil, nil, 131072)
 			scenario.req.model.ShortName = "model"
 			scenario.req.opts.NumCtx = 65536
-			scenario.req.numCtxAuto = auto
+			scenario.req.numCtxAuto = tt.auto
 			var attempts []string
-			s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
-				if config.FitContext {
-					attempts = append(attempts, "fit")
-					return &mockLlm{loadErr: loadCrash, contextLength: 131072}, nil
+			var first uint64
+			s.newServerFn = func(_ ml.SystemInfo, gpus []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+				reserved := config.ReservedMemory
+				if len(gpus) > 0 {
+					reserved = gpus[0].ReservedMemory
 				}
-				attempts = append(attempts, strconv.Itoa(opts.NumCtx))
+				if len(attempts) == 0 {
+					first = reserved
+				}
+				attempt := strconv.Itoa(opts.NumCtx)
+				if config.FitContext {
+					attempt = fmt.Sprintf("leave %d GiB", 1+(reserved-first)>>30)
+				}
+				attempts = append(attempts, attempt)
 				return &mockLlm{loadErr: loadCrash, contextLength: opts.NumCtx}, nil
 			}
 
-			// Each failure unloads one model, then each one halves the context.
-			for s.load(scenario.req, getSystemInfoFn(), []ml.DeviceInfo{gpu}, len(s.loaded) > 0) {
+			for s.load(scenario.req, getSystemInfoFn(), tt.gpus, len(s.loaded) > 0) {
 				if r := s.findRunnerToUnload(scenario.req.loadGPUs...); r != nil {
 					delete(s.loaded, r.modelKey)
 				}
 			}
-			require.EqualError(t, <-scenario.req.errCh, "not enough memory to load model with a context length of "+want[len(want)-1])
-			require.Equal(t, want, attempts)
+			require.EqualError(t, <-scenario.req.errCh, "not enough memory to load model with a context length of 65536")
+			require.Equal(t, tt.want, attempts)
 		})
 	}
 }
 
-func TestSchedFirstLoadOOMHalvesContext(t *testing.T) {
+func TestSchedFirstLoadOOMFitsAgain(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), time.Second)
 	defer done()
 	s := InitScheduler(ctx)
 	s.waitForRecovery = 10 * time.Millisecond
 	s.getGpuFn = func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
-		g := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "Vulkan"}, Integrated: true}
+		g := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA"}}
 		g.TotalMemory = 24 * format.GigaByte
 		g.FreeMemory = 20 * format.GigaByte
 		return []ml.DeviceInfo{g}
@@ -1941,13 +1956,13 @@ func TestSchedFirstLoadOOMHalvesContext(t *testing.T) {
 	s.getSystemInfoFn = getSystemInfoFn
 
 	loadCrash := errors.New("cudaMalloc failed: out of memory")
-	var seenNumCtx []int
+	var reserved []uint64
 	s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
-		seenNumCtx = append(seenNumCtx, opts.NumCtx)
-		if len(seenNumCtx) <= 2 {
-			return &mockLlm{modelPath: model, loadErr: loadCrash, contextLength: 131072 / len(seenNumCtx)}, nil
+		reserved = append(reserved, gpus[0].ReservedMemory)
+		if len(reserved) <= 2 {
+			return &mockLlm{modelPath: model, loadErr: loadCrash}, nil
 		}
-		return &mockLlm{modelPath: model, vramSize: 1 * format.GigaByte, contextLength: opts.NumCtx}, nil
+		return &mockLlm{modelPath: model, vramSize: 1 * format.GigaByte, contextLength: 58368}, nil
 	}
 
 	scenario := newScenarioRequestWithContext(t, ctx, "first-load-crashing-model", 1*format.GigaByte, nil, nil, 131072)
@@ -1959,8 +1974,8 @@ func TestSchedFirstLoadOOMHalvesContext(t *testing.T) {
 
 	select {
 	case runner := <-scenario.req.successCh:
-		require.Equal(t, 32768, runner.Options.NumCtx)
-		require.Equal(t, []int{4096, 65536, 32768}, seenNumCtx)
+		require.Equal(t, 58368, runner.Options.NumCtx)
+		require.Equal(t, []uint64{0, 1 << 30, 3 << 30}, reserved)
 	case err := <-scenario.req.errCh:
 		t.Fatalf("expected retry success, got error %v", err)
 	case <-ctx.Done():
@@ -2083,7 +2098,7 @@ func TestSchedFitsContextByModelType(t *testing.T) {
 func TestSchedReusesLoadedContext(t *testing.T) {
 	const max = 131072
 	type loaded struct {
-		numCtx, min int // min is 0 if it wasn't automatic, or was halved
+		numCtx, min int // min is 0 if it wasn't automatic
 		auto        bool
 	}
 	chat, tools := minAutoContext, minAutoContextTools
@@ -2099,7 +2114,6 @@ func TestSchedReusesLoadedContext(t *testing.T) {
 		{"small auto, auto", loaded{6144, chat, true}, chat, true, false},
 		{"small auto, auto with tools", loaded{6144, chat, true}, tools, true, true},
 		{"small auto for tools, auto with tools", loaded{16384, tools, true}, tools, true, false},
-		{"halved auto, auto with tools", loaded{8192, 0, true}, tools, true, false},
 		{"explicit, auto", loaded{4096, 0, false}, chat, true, true},
 		{"explicit maximum, auto", loaded{max, 0, false}, chat, true, false},
 		{"auto, same explicit", loaded{22016, chat, true}, 22016, false, false},
@@ -2204,13 +2218,12 @@ func TestSchedRuntimeOOMExpiresLoadedRunners(t *testing.T) {
 	require.Equal(t, time.Duration(0), current.sessionDuration)
 	require.Equal(t, time.Duration(0), other.sessionDuration)
 	require.Len(t, s.expiredCh, 2)
-	require.Empty(t, s.maxNumCtx, "unloading the other model made room")
+	require.Empty(t, s.leaveFree, "unloading the other model made room")
 
 	delete(s.loaded, other.modelKey)
-	current.numCtxAuto = true
-	current.llama = &mockLlm{contextLength: 712448}
+	current.numCtxAuto, current.minNumCtx = true, minAutoContext
 	s.expireRunnersForRuntimeOOM(currentModel, errors.New("cudaMalloc failed: out of memory"))
-	require.Equal(t, 356224, s.maxNumCtx[current.modelKey])
+	require.EqualValues(t, 1<<30, s.leaveFree[current.modelKey])
 }
 
 func TestSchedLlamaServerEvictsExistingOnPending(t *testing.T) {
@@ -2476,16 +2489,16 @@ func TestSchedKeepsCacheLimitAfterRetry(t *testing.T) {
 	scenario.req.opts.NumCtx = minAutoContext
 	var got []string
 	s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
-		got = append(got, fmt.Sprintf("fit=%t num_ctx=%d cache=%s", config.FitContext, opts.NumCtx, format.HumanBytes2(config.MaxCacheRAM)))
+		got = append(got, format.HumanBytes2(config.MaxCacheRAM))
 		if len(got) == 1 {
-			return &mockLlm{loadErr: errors.New("cudaMalloc failed: out of memory"), contextLength: 32768}, nil
+			return &mockLlm{loadErr: errors.New("cudaMalloc failed: out of memory")}, nil
 		}
 		return scenario.srv, nil
 	}
 	info := ml.SystemInfo{PhysicalMemory: 16 << 30, TotalMemory: 16 << 30, FreeMemory: 12 << 30}
 	for s.load(scenario.req, info, getGpuFn(t.Context(), nil), false) {
 	}
-	require.Equal(t, []string{"fit=true num_ctx=4096 cache=2.0 GiB", "fit=false num_ctx=16384 cache=2.0 GiB"}, got)
+	require.Equal(t, []string{"2.0 GiB", "2.0 GiB"}, got)
 }
 
 func TestSchedReservesMemoryFitCannotSee(t *testing.T) {

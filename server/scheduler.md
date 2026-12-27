@@ -55,21 +55,22 @@ a different total.
 Other apps can use GPU memory too, so a model can still run out.
 
 **While loading,** the scheduler unloads another model and tries again. If there is
-none, it tries half the context, down to 4k. If that fails too, the user sees:
+none, llama-server measures again what fits, and leaves twice as much memory free:
+2 GB, then 4 GB, and so on. If none of that helps, the user sees:
 
 ```
 Error: 500 Internal Server Error: not enough memory to load gemma4:12b with a context length of 4096
 ```
 
 **While answering,** the request fails and the loaded models are unloaded. If only
-one was loaded, it gets half the context next time. The user sees:
+one was loaded, it leaves twice as much memory free next time. The user sees:
 
 ```
 Error: 500 Internal Server Error: llama-server completion error: out of memory: Compute error.
 ```
 
-A model keeps the smaller context until Ollama restarts. If the user set the context
-length, it never changes.
+A model keeps leaving that much free until Ollama restarts. If the user set the
+context length, it never changes.
 
 ## MLX
 

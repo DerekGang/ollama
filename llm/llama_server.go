@@ -146,7 +146,6 @@ type llamaServerRunner struct {
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
 	requireFull        bool   // stop loading when doesNotFit is set
 	doesNotFit         atomic.Bool
-	contextPerSlot     atomic.Int64 // context each parallel request gets, parsed from the logs while loading
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
@@ -1227,9 +1226,6 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	s.requireFull = requireFull
 
 	if err := s.WaitUntilRunning(ctx); err != nil {
-		if s.launch.config.FitContext {
-			s.options.NumCtx = int(s.contextPerSlot.Load())
-		}
 		retried, retryErr := s.retryWithMMProjCPUOffload(err)
 		if retryErr != nil {
 			return nil, retryErr
@@ -1359,7 +1355,6 @@ func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	s.totalLayers = s.launch.modelLayers
 	s.gpuLayers, s.gpuLayerOverflow = 0, 0
 	s.doesNotFit.Store(false)
-	s.contextPerSlot.Store(int64(s.metadata.KV().ContextLength()))
 	s.vramByDevice = nil
 	s.systemFreeAtLoad = make(map[string]uint64)
 	s.status.SetLastError("")
@@ -3211,7 +3206,6 @@ var bufferSizeRegex = regexp.MustCompile(`^[^:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
-	fitContextRegex           = regexp.MustCompile(`context size reduced from (\d+) to (\d+)`)
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
 )
 
@@ -3333,15 +3327,6 @@ func (w *memoryParsingWriter) parsePlacementLocked(line string) {
 	// Logged before weights load, for one GPU ("target of 1024 MiB") or several ("targets on all devices").
 	if strings.Contains(line, "cannot meet free memory target") {
 		s.doesNotFit.Store(true)
-	}
-	// These are totals for all slots, which start from the model's maximum for each
-	// slot, or once if they share a cache.
-	if m := fitContextRegex.FindStringSubmatch(line); m != nil {
-		full, fullErr := strconv.ParseInt(m[1], 10, 64)
-		fitted, fittedErr := strconv.ParseInt(m[2], 10, 64)
-		if perSlot := int64(s.metadata.KV().ContextLength()); fullErr == nil && fittedErr == nil && perSlot > 0 {
-			s.contextPerSlot.Store(fitted / max(1, full/perSlot))
-		}
 	}
 	if m := fitOverflowingLayersRegex.FindStringSubmatch(line); m != nil {
 		if overflowing, err := strconv.Atoi(m[1]); err == nil {

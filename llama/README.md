@@ -152,9 +152,10 @@ the CPU buffers but not CUDA's memory. If it lands, measure again on a DGX Spark
 and lower the reserve.
 
 These numbers only save a failed load. If a model still runs out of memory, the
-scheduler unloads another model or halves the context.
+scheduler unloads another model. With nothing left to unload, it has fit measure again
+and leave twice as much memory free: 2 GiB, then 4 GiB, and so on.
 
-Ollama reads fit's decision from two log lines, `cannot meet free memory target`
-and `context size reduced from`, and the final context from `/props`. CI checks
-that both lines are still in `common/fit.cpp`. The context in the logs is the total
-for all parallel requests. Everywhere else in Ollama, a context is for one request.
+The log line `cannot meet free memory target` tells Ollama that the full context
+doesn't fit. CI checks that it's still in `common/fit.cpp`. The context comes from
+`/props`, which gives it for one request. The logs give the total for all parallel
+requests.
