@@ -1249,6 +1249,7 @@ def run(server, root, binary, screens, compaction_only):
 
         tm("send-keys", "C-t")
         screen("62-hidden", "Thinking hidden", absent=("Saved test thought.",))
+        screen("62-passed", "One two three.", absent=("Thinking hidden",))  # Without another key.
         tm("send-keys", "C-l")
         screen("62-blank", "█", absent=("One two three.", "Saved test thought."))
         tm("send-keys", "C-t")
