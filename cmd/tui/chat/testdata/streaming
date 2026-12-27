@@ -441,6 +441,13 @@ def run(server, root, binary, screens, compaction_only):
         tm("send-keys", "-l", "?")
         screen("01-help-alias", "▸ /?", "Show commands", editor=False)
         tm("send-keys", "C-u")
+        # The menu gets shorter with each letter, but keeps the row that still matches.
+        for letter in "/compact":
+            tm("send-keys", "-l", letter)
+            time.sleep(.05)
+        screen("01-letters", "▸ /compact", "Summarize older messages", editor=False, absent=("/copy",))
+        tm("send-keys", "C-u")
+        screen("01-no-menu", "Send a message", absent=("/compact",))
         send("/reviewer ask")
         screen("01-idle-ask", mode="ask")
         send("/reviewer full extra")
@@ -597,7 +604,8 @@ def run(server, root, binary, screens, compaction_only):
         tm("send-keys", "Enter")
         screen("13-running", "Running echo checking")
         tm("send-keys", "C-o")
-        screen("13-output", "Running echo checking", "\n    checking\n", "Output shown")
+        screen("13-shown", "Output shown")  # It can be gone before a slow shell prints.
+        screen("13-output", "Running echo checking", "\n    checking\n")
         (project / "ready").touch()
         assert check_finished.wait(5), "showing output blocked the next model step"
         screen("14-result", "Finished Run the check", "Approved by you · once", "\n    passed\n")
