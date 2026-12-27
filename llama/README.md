@@ -116,10 +116,16 @@ if the smallest one doesn't fit. Ollama passes:
 | --- | --- |
 | Other loaded models, on Macs and Windows | what they use |
 | Other apps, on Windows GPUs that share RAM | the RAM in use |
-| The image or audio projector | its size |
+| A container's memory limit, on Linux GPUs that share RAM | the free memory it can't use |
 | What else llama-server keeps in RAM | see below |
 
 Setting `LLAMA_ARG_FIT_TARGET` for `ollama serve` replaces all of this.
+
+llama-server counts draft models and the image or audio projector itself. It adds
+the projector to the target of the device with the same position in the list of all
+devices, so the GPUs have to come before the CPU in that list. That's why Ollama
+starts llama-server in the folder of the GPU library, instead of passing the
+library in `GGML_BACKEND_PATH`, which is loaded last.
 
 Fit [assumes system memory is unlimited](https://github.com/ggml-org/llama.cpp/blob/b13665/common/fit.h#L29).
 That's fine while the context is in GPU memory. Without a GPU, or on Linux GPUs
@@ -129,7 +135,8 @@ makes room for:
 
 - **Past prompts** (`--cache-ram`), so that going back to an earlier conversation
   doesn't read it again. The limit is llama-server's own 8 GiB, or an eighth of the
-  RAM on machines with less than 64 GiB. Conversations larger than the limit aren't
+  RAM on machines with less than 64 GiB. Other GPUs have the same limit, but don't
+  need room for it. Conversations larger than the limit aren't
   kept, so a lower one costs time: with 3 GiB instead of 8, going back to a chat of
   25,000 tokens took 72 seconds instead of 2 on a Jetson with 64 GB.
 - **CPU buffers and CUDA's own memory**, on GPUs that share RAM: a twentieth of the
@@ -149,4 +156,5 @@ scheduler unloads another model or halves the context.
 
 Ollama reads fit's decision from two log lines, `cannot meet free memory target`
 and `context size reduced from`, and the final context from `/props`. CI checks
-that both lines are still in `common/fit.cpp`.
+that both lines are still in `common/fit.cpp`. The context in the logs is the total
+for all parallel requests. Everywhere else in Ollama, a context is for one request.

@@ -366,7 +366,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 
 					// Update free memory from currently loaded models
 					logutil.Trace("updating free space", "gpu_count", len(gpus), "model", pending.model.ModelPath)
-					s.updateFreeSpace(systemInfo, gpus)
+					s.updateFreeSpace(&systemInfo, gpus)
 
 					if loadedCount == 0 {
 						// No models loaded. Load the model but prefer the best fit.
@@ -627,9 +627,8 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
 			config.FitContext = fitContext
-			if fitContext {
-				loadGpus = reserveRAM(&config, systemInfo, loadGpus, modelSize)
-			}
+			config.MaxCacheRAM = min(systemInfo.TotalMemory/8, llm.DefaultCacheRAM)
+			loadGpus = reserveRAM(&config, systemInfo, loadGpus, modelSize)
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -865,22 +864,26 @@ func hasRoomFor(modelSize, available uint64) bool {
 	return modelSize+smallContextMemory <= available
 }
 
-// reserveRAM keeps a context sized to fit from using up the RAM, without a GPU or
-// on a Linux GPU that shares it. Fit doesn't count everything llama-server keeps
-// in RAM, such as past prompts. Macs and Windows leave enough already. See
+// reserveRAM has fit leave RAM free that it doesn't know is needed, without a GPU
+// or on a Linux GPU that shares the RAM. Macs and Windows leave enough already. See
 // llama/README.md.
 func reserveRAM(config *llm.LlamaServerConfig, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelSize uint64) []ml.DeviceInfo {
 	free := systemInfo.FreeMemory
-	cache := min(systemInfo.TotalMemory/8, llm.DefaultCacheRAM)
-	keep := cache + systemInfo.TotalMemory/20
+	// Room for past prompts, and a twentieth to spare. A context that was asked for
+	// can use that too.
+	var keep uint64
+	if config.FitContext {
+		keep = config.MaxCacheRAM + systemInfo.TotalMemory/20
+	}
 
 	if len(gpus) == 0 {
-		// The model and its context can use half of the RAM. Fit starts from all
-		// the RAM in the machine, leaves 1 GB of it, and doesn't count weights
-		// that are rearranged for the CPU.
-		budget := min(systemInfo.TotalMemory/2, free-min(free, keep)) + format.GibiByte
-		config.ReservedMemory = systemInfo.PhysicalMemory - min(systemInfo.PhysicalMemory, budget) + modelSize
-		config.MaxCacheRAM = cache
+		if config.FitContext {
+			// The model and its context can use half of the RAM. Fit starts from all
+			// the RAM in the machine, leaves 1 GB of it, and doesn't count weights
+			// that are rearranged for the CPU.
+			budget := min(systemInfo.TotalMemory/2, free-min(free, keep)) + format.GibiByte
+			config.ReservedMemory = systemInfo.PhysicalMemory - min(systemInfo.PhysicalMemory, budget) + modelSize
+		}
 		return gpus
 	}
 
@@ -891,10 +894,11 @@ func reserveRAM(config *llm.LlamaServerConfig, systemInfo ml.SystemInfo, gpus []
 			continue
 		}
 		usable := availableMemory(systemInfo, *gpu)
+		// In a container, llama-server sees the free memory of the whole machine.
+		gpu.ReservedMemory += gpu.FreeMemory - usable
 		reserve := keep - min(keep, free-usable) // less the RAM this GPU can't use anyway
 		// Never so much that layers move to the CPU, which wouldn't save any RAM.
 		gpu.ReservedMemory += min(reserve, usable-min(usable, modelSize+smallContextMemory))
-		config.MaxCacheRAM = cache
 	}
 	return gpus
 }
@@ -926,7 +930,7 @@ func availableMemory(systemInfo ml.SystemInfo, gpus ...ml.DeviceInfo) uint64 {
 			discrete += gpu.FreeMemory
 		}
 	}
-	if systemInfo.FreeMemory > 0 {
+	if systemInfo.TotalMemory > 0 {
 		shared = min(shared, systemInfo.FreeMemory)
 	}
 	return discrete + shared
@@ -1253,7 +1257,7 @@ func runnerUsesMmap(r *runnerRef) bool {
 
 // updateFreeSpace takes what the loaded models use off each GPU's free memory,
 // and has llama-server leave that much free where it can't see it.
-func (s *Scheduler) updateFreeSpace(systemInfo ml.SystemInfo, allGpus []ml.DeviceInfo) {
+func (s *Scheduler) updateFreeSpace(systemInfo *ml.SystemInfo, allGpus []ml.DeviceInfo) {
 	for i := range allGpus {
 		gpu := &allGpus[i]
 		used := s.loadedMemory(*gpu)
@@ -1270,6 +1274,11 @@ func (s *Scheduler) updateFreeSpace(systemInfo ml.SystemInfo, allGpus []ml.Devic
 		if gpu.Library == "Metal" || runtime.GOOS == "windows" {
 			// A new llama-server only sees its own memory use here.
 			gpu.ReservedMemory += used
+		}
+		if gpu.Integrated && systemInfo.TotalMemory < systemInfo.PhysicalMemory {
+			// A container's limit doesn't count what models use on a GPU that shares
+			// the RAM. Keep them all within it anyway.
+			systemInfo.FreeMemory -= min(systemInfo.FreeMemory, used)
 		}
 	}
 }
