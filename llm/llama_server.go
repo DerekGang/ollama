@@ -609,7 +609,12 @@ func SetupLlamaServerCommandEnv(cmd *exec.Cmd, exe string, gpuLibs []string, ext
 		envUpdates[k] = v
 	}
 
-	libraryPaths := llamaServerLibraryPaths(exe, gpuLibs, envUpdates)
+	// llama.cpp looks for GPU libraries here, and loads them before the one for the
+	// CPU. With GGML_BACKEND_PATH they come after it, and fit then leaves room for
+	// the projector on the wrong device.
+	cmd.Dir = gpuBackendDir(exe, gpuLibs)
+
+	libraryPaths := llamaServerLibraryPaths(exe, gpuLibs)
 	pathEnv := llamaServerLibraryPathEnv()
 	envUpdates[pathEnv] = strings.Join(libraryPaths, string(filepath.ListSeparator))
 
@@ -644,7 +649,18 @@ func llamaServerLibraryPathEnv() string {
 	}
 }
 
-func llamaServerLibraryPaths(exe string, gpuLibs []string, envUpdates map[string]string) []string {
+// gpuBackendDir returns the first folder with a GPU library, if it's not the one
+// llama-server is in.
+func gpuBackendDir(exe string, gpuLibs []string) string {
+	for _, dir := range gpuLibs {
+		if dir != ml.LibOllamaPath && dir != filepath.Dir(exe) && findLlamaServerGPUBackend(dir) != "" {
+			return dir
+		}
+	}
+	return ""
+}
+
+func llamaServerLibraryPaths(exe string, gpuLibs []string) []string {
 	llamaDir := filepath.Dir(exe)
 	seen := map[string]bool{}
 	var libraryPaths []string
@@ -664,11 +680,6 @@ func llamaServerLibraryPaths(exe string, gpuLibs []string, envUpdates map[string
 	for _, dir := range gpuLibs {
 		if dir == ml.LibOllamaPath || dir == llamaDir {
 			continue
-		}
-		if envUpdates["GGML_BACKEND_PATH"] == "" {
-			if backend := findLlamaServerGPUBackend(dir); backend != "" {
-				envUpdates["GGML_BACKEND_PATH"] = backend
-			}
 		}
 		addPath(dir)
 	}
@@ -881,66 +892,31 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 	return false, ""
 }
 
+// extraEnvsForStart has llama-server leave free what it can't see is needed, on
+// top of its default.
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	pad, ok := launch.mmprojFitTargetMiB()
-	if !ok {
-		pad = defaultFitTargetMiB
-	}
-	mib := func(bytes uint64) uint64 { return (bytes + bytesPerMiB - 1) / bytesPerMiB }
-	reserved := []uint64{mib(launch.config.ReservedMemory)}
+	reserved := []uint64{launch.config.ReservedMemory}
 	if len(launch.gpus) > 0 {
 		reserved = reserved[:0]
 		for _, gpu := range launch.gpus {
-			reserved = append(reserved, mib(gpu.ReservedMemory))
+			reserved = append(reserved, gpu.ReservedMemory)
 		}
 	}
-	if !ok && slices.Max(reserved) == 0 {
-		return launch.extraEnvs
-	}
-	fitTarget := func(base uint64) string {
-		var targets []string
-		for _, mib := range reserved {
-			targets = append(targets, strconv.FormatUint(base+pad+mib, 10))
-		}
-		return strings.Join(targets, ",")
-	}
-
-	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
-		existingTarget, err := strconv.ParseUint(existing, 10, 64)
-		if err != nil {
-			slog.Warn("invalid llama-server fit target", "env", llamaArgFitTargetEnv, "value", existing, "error", err)
-			return launch.extraEnvs
-		}
-
-		envs := cloneStringMap(launch.extraEnvs)
-		envs[llamaArgFitTargetEnv] = fitTarget(existingTarget)
-		return envs
-	}
-
-	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
-		// Preserve an inherited user override. SetupLlamaServerCommandEnv
-		// will pass it through unless extraEnvs overrides it.
+	// Keep a target that the user set for ollama serve.
+	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok || slices.Max(reserved) == 0 {
 		return launch.extraEnvs
 	}
 
+	var targets []string
+	for _, bytes := range reserved {
+		targets = append(targets, strconv.FormatUint(defaultFitTargetMiB+(bytes+bytesPerMiB-1)/bytesPerMiB, 10))
+	}
 	envs := cloneStringMap(launch.extraEnvs)
-	envs[llamaArgFitTargetEnv] = fitTarget(0)
+	envs[llamaArgFitTargetEnv] = strings.Join(targets, ",")
 	return envs
 }
 
-func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
-	if len(launch.projectors) == 0 || launch.mmprojMemory == 0 {
-		return 0, false
-	}
-	if disable, _ := launch.mmprojOffloadDisabled(); disable {
-		return 0, false
-	}
-
-	requiredMemory := launch.mmprojMemory + mmprojOffloadHeadroom
-	return (requiredMemory + bytesPerMiB - 1) / bytesPerMiB, true
-}
-
-// mmprojMemoryRequirement is a stopgap until fit accounts for mmproj memory directly.
+// mmprojMemoryRequirement returns the size of the projector's weights.
 func mmprojMemoryRequirement(modelPath string, f *gguf.Model, projectors []string) (uint64, error) {
 	if len(projectors) == 0 {
 		return 0, nil

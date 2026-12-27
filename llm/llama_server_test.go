@@ -1537,8 +1537,7 @@ func TestSetupLlamaServerCommandEnv(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	backendPath := filepath.Join(gpuDir, backendName)
-	if err := os.WriteFile(backendPath, nil, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(gpuDir, backendName), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1557,8 +1556,11 @@ func TestSetupLlamaServerCommandEnv(t *testing.T) {
 		}
 	}
 
-	if got := env["GGML_BACKEND_PATH"]; got != backendPath {
-		t.Fatalf("GGML_BACKEND_PATH = %q, want %q", got, backendPath)
+	if cmd.Dir != gpuDir {
+		t.Fatalf("working directory = %q, want %q", cmd.Dir, gpuDir)
+	}
+	if got, ok := env["GGML_BACKEND_PATH"]; ok {
+		t.Fatalf("GGML_BACKEND_PATH = %q, want it unset", got)
 	}
 	if got := env["OLLAMA_DEBUG"]; got != "1" {
 		t.Fatalf("OLLAMA_DEBUG = %q, want %q", got, "1")
@@ -2648,75 +2650,6 @@ func TestShouldRetryMMProjCPUOffload(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestMMProjFitTargetExtraEnvs(t *testing.T) {
-	t.Setenv(llamaArgFitTargetEnv, "")
-	_ = os.Unsetenv(llamaArgFitTargetEnv)
-
-	const (
-		projectorMemoryMiB = uint64(933)
-		projectorPadMiB    = projectorMemoryMiB + mmprojOffloadHeadroom/bytesPerMiB
-	)
-
-	fitTargetValue := func(mib uint64) string {
-		return fmt.Sprint(mib)
-	}
-
-	assertFitTarget := func(t *testing.T, got map[string]string, wantMiB uint64) {
-		t.Helper()
-		if got[llamaArgFitTargetEnv] != fitTargetValue(wantMiB) {
-			t.Fatalf("fit target = %q, want %d", got[llamaArgFitTargetEnv], wantMiB)
-		}
-	}
-
-	newLaunch := func(extraEnvs map[string]string) llamaServerLaunchConfig {
-		return llamaServerLaunchConfig{
-			projectors:   []string{"model.gguf"},
-			mmprojMemory: projectorMemoryMiB * bytesPerMiB,
-			opts:         api.DefaultOptions(),
-			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, Integrated: true, FreeMemory: 32 << 30}},
-			modelLayers:  81,
-			extraEnvs:    extraEnvs,
-		}
-	}
-
-	t.Run("sets projector pad when no fit target exists", func(t *testing.T) {
-		launch := newLaunch(map[string]string{"KEEP": "1"})
-
-		got := launch.extraEnvsForStart()
-		assertFitTarget(t, got, projectorPadMiB)
-		if _, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
-			t.Fatal("extraEnvsForStart mutated launch.extraEnvs")
-		}
-	})
-
-	for _, tt := range []struct {
-		name               string
-		launchFitTargetMiB uint64
-	}{
-		{name: "adds projector pad to existing launch fit target", launchFitTargetMiB: 2048},
-		{name: "adds projector pad to smaller launch fit target", launchFitTargetMiB: 512},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			launch := newLaunch(map[string]string{
-				llamaArgFitTargetEnv: fitTargetValue(tt.launchFitTargetMiB),
-			})
-
-			got := launch.extraEnvsForStart()
-			assertFitTarget(t, got, tt.launchFitTargetMiB+projectorPadMiB)
-		})
-	}
-
-	t.Run("preserves inherited user fit target", func(t *testing.T) {
-		t.Setenv(llamaArgFitTargetEnv, fitTargetValue(256))
-		launch := newLaunch(map[string]string{})
-
-		got := launch.extraEnvsForStart()
-		if _, ok := got[llamaArgFitTargetEnv]; ok {
-			t.Fatalf("user env should not be overridden, got extra env %q", got[llamaArgFitTargetEnv])
-		}
-	})
 }
 
 func TestMMProjMemoryRequirement(t *testing.T) {
@@ -4898,10 +4831,17 @@ func TestFitTargetLeavesReservedMemory(t *testing.T) {
 		{"nothing reserved", llamaServerLaunchConfig{gpus: gpus(0)}, ""},
 		{"other models loaded", llamaServerLaunchConfig{gpus: gpus(2048)}, "3072"},
 		{"on one of two GPUs", llamaServerLaunchConfig{gpus: gpus(0, 2048)}, "1024,3072"},
+		{"without a GPU", llamaServerLaunchConfig{config: LlamaServerConfig{ReservedMemory: 2048 * bytesPerMiB}}, "3072"},
 	} {
 		if got := tt.launch.extraEnvsForStart()[llamaArgFitTargetEnv]; got != tt.want {
 			t.Errorf("%s: fit target = %q, want %q", tt.name, got, tt.want)
 		}
+	}
+
+	t.Setenv(llamaArgFitTargetEnv, "256")
+	launch := llamaServerLaunchConfig{gpus: gpus(2048)}
+	if got, ok := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; ok {
+		t.Errorf("fit target = %q, want the user's setting", got)
 	}
 }
 
