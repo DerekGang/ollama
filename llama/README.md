@@ -136,9 +136,9 @@ makes room for:
 - **Past prompts** (`--cache-ram`), so that going back to an earlier conversation
   doesn't read it again. The limit is llama-server's own 8 GiB, or an eighth of the
   RAM on machines with less than 64 GiB. Other GPUs have the same limit, but don't
-  need room for it. Conversations larger than the limit aren't
-  kept, so a lower one costs time: with 3 GiB instead of 8, going back to a chat of
-  25,000 tokens took 72 seconds instead of 2 on a Jetson with 64 GB.
+  need room for it. Conversations larger than the limit aren't kept, so a lower one
+  costs time: with 3 GiB instead of 8, going back to a chat of 25,000 tokens took 72
+  seconds instead of 2 on a Jetson with 64 GB.
 - **CPU buffers and CUDA's own memory**, on GPUs that share RAM: a twentieth of the
   RAM. They took up to 6 GB more than fit left for them on a DGX Spark.
 - **Rearranged weights**, without a GPU. The model and its context can use half of
