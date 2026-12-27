@@ -40,9 +40,9 @@ type LlmRequest struct {
 	errCh           chan error
 	schedAttempts   uint
 
-	// numCtxAuto is true when NumCtx came from Ollama's default rather than
-	// explicit request, model, or environment config. llama-server then loads
-	// the largest context that fits.
+	// numCtxAuto is true when the request, model and environment don't set a
+	// context length. The model then gets the most that fits, and NumCtx is the
+	// least that the request needs.
 	numCtxAuto bool
 
 	// tools is true when the request has tools, which need a larger context.
@@ -251,6 +251,12 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 		numBatchAuto:    numBatchAuto,
 		shift:           shift,
 		tools:           tools,
+	}
+	if numCtxAuto {
+		req.opts.NumCtx = minAutoContext
+		if tools {
+			req.opts.NumCtx = minAutoContextTools
+		}
 	}
 
 	key := schedulerModelKey(req.model)
@@ -582,7 +588,8 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 	loadGpus := gpus
 	var launchOpts api.Options
 	var fitContext, canSpread bool
-	var minFitCtx int
+	var minNumCtx int
+	var partialGPU bool
 
 	if llama == nil {
 		var err error
@@ -596,13 +603,14 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 				return false
 			}
 
-			maxNumCtx := s.maxNumCtx[schedulerModelKey(req.model)]
-			fitContext = req.numCtxAuto && maxNumCtx == 0 && req.opts.NumGPU != 0 && !explicitPartialGPUOffload(req.opts, f)
-			if fitContext {
-				minFitCtx = req.minFitContext()
-				req.opts.NumCtx = minFitCtx
-			} else if req.numCtxAuto && maxNumCtx > 0 {
+			if maxNumCtx := s.maxNumCtx[schedulerModelKey(req.model)]; req.numCtxAuto && maxNumCtx > 0 {
 				req.opts.NumCtx = maxNumCtx
+			} else if req.numCtxAuto {
+				minNumCtx = req.opts.NumCtx
+				// Fit doesn't count the RAM that layers kept off the GPU use, so
+				// those get the minimum.
+				partialGPU = explicitPartialGPUOffload(req.opts, f)
+				fitContext = !partialGPU
 			}
 
 			modelSize := modelFileSize(req.model.modelPaths()...)
@@ -762,7 +770,8 @@ iGPUScan:
 		loading:         true,
 		pid:             llama.Pid(),
 		numCtxAuto:      req.numCtxAuto,
-		minFitCtx:       minFitCtx,
+		minNumCtx:       minNumCtx,
+		partialGPU:      partialGPU,
 		numBatchAuto:    req.numBatchAuto,
 		useMMapAuto:     req.useMMapAuto,
 		contextShift:    req.model.ModelPath != "" && launchContextShift(req.shift, req.model),
@@ -816,24 +825,17 @@ iGPUScan:
 	return false
 }
 
-// The least context to load automatically. llama-server moves layers to the CPU
-// rather than fit less.
+// The least context to load automatically, without and with tools. llama-server
+// moves layers to the CPU rather than fit less.
 const (
-	minFitContext      = 4096
-	minFitContextTools = 16384
+	minAutoContext      = 4096
+	minAutoContextTools = 16384
 )
-
-func (req *LlmRequest) minFitContext() int {
-	if req.tools {
-		return minFitContextTools
-	}
-	return minFitContext
-}
 
 // halveContext makes a model that ran out of memory with nothing left to unload
 // use half the context until Ollama restarts, unless it's already at the minimum.
 func (s *Scheduler) halveContext(m *Model, numCtx int) bool {
-	half := max(numCtx/2, minFitContext)
+	half := max(numCtx/2, minAutoContext)
 	if m.IsMLX() || half >= numCtx {
 		return false
 	}
@@ -1294,7 +1296,8 @@ type runnerRef struct {
 	modelKey     string
 	numParallel  int
 	numCtxAuto   bool
-	minFitCtx    int // least context llama-server could pick, 0 if it didn't
+	minNumCtx    int  // least context it was loaded for, 0 if that wasn't automatic
+	partialGPU   bool // num_gpu kept part of it off the GPU, so it got that minimum
 	numBatchAuto bool
 	useMMapAuto  bool
 	contextShift bool
@@ -1343,9 +1346,12 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
-	if runner.numCtxAuto && req.numCtxAuto {
-		minCtx := req.minFitContext()
-		if runner.minFitCtx > 0 && runner.minFitCtx < minCtx && optsExisting.NumCtx < effectiveContext(minCtx, runner.trainContext) {
+	if req.numCtxAuto {
+		limited := !runner.numCtxAuto || runner.partialGPU && req.opts.NumGPU < 0
+		if limited && (runner.trainContext == 0 || optsExisting.NumCtx < runner.trainContext) {
+			return "an earlier request limited the context, and this one gets the most that fits"
+		}
+		if runner.minNumCtx > 0 && runner.minNumCtx < req.opts.NumCtx && optsExisting.NumCtx < optsNew.NumCtx {
 			return "request has tools, which need a larger context"
 		}
 		optsNew.NumCtx = optsExisting.NumCtx

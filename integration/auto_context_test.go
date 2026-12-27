@@ -111,6 +111,10 @@ func maxContextLength(ctx context.Context, t *testing.T, client *api.Client, mod
 	return int(length)
 }
 
+func partlyOnCPU(m *api.ProcessModelResponse) bool {
+	return m.SizeVRAM > 0 && m.SizeVRAM < m.Size*9/10
+}
+
 // checkAutoContext sends a request, checks the context it was loaded with, and
 // returns that context.
 func checkAutoContext(ctx context.Context, t *testing.T, client *api.Client, req api.ChatRequest) int {
@@ -139,14 +143,8 @@ func checkAutoContext(ctx context.Context, t *testing.T, client *api.Client, req
 	if before != nil && before.ContextLength == m.ContextLength {
 		return m.ContextLength // already loaded
 	}
-	if m.Runner == "mlx" {
-		return m.ContextLength // only a hint, so other models can stay loaded
-	}
-	if m.SizeVRAM > 0 && m.SizeVRAM < m.Size*9/10 && m.ContextLength > minimum {
+	if partlyOnCPU(m) && m.ContextLength > minimum {
 		t.Errorf("%s: a context of %d moved layers to the CPU, %d of %d bytes are on the GPU", req.Model, m.ContextLength, m.SizeVRAM, m.Size)
-	}
-	if len(others) > 0 && m.ContextLength < limit {
-		t.Errorf("%s: loaded beside %v with a context of %d, want %d", req.Model, others, m.ContextLength, limit)
 	}
 	return m.ContextLength
 }
@@ -199,7 +197,9 @@ func runAutoContextTools(t *testing.T, model string) {
 func runExplicitContext(t *testing.T, model string) {
 	ctx, client := autoContextClient(t, model)
 	req := autoContextRequest(model)
-	want := min(8192, maxContextLength(ctx, t, client, model))
+	auto := checkAutoContext(ctx, t, client, req)
+
+	const want = 4096
 	req.Options = map[string]any{"num_ctx": want}
 	if _, err := autoContextReply(ctx, client, req, func() {}); err != nil {
 		t.Fatal(err)
@@ -207,14 +207,29 @@ func runExplicitContext(t *testing.T, model string) {
 	if m, _ := findRunning(ctx, t, client, model); m == nil || m.ContextLength != want {
 		t.Fatalf("got %+v, want a context of %d", m, want)
 	}
+
+	// The next request that doesn't set one gets the most that fits again.
+	req.Options = nil
+	if got := checkAutoContext(ctx, t, client, req); got < auto*9/10 {
+		t.Errorf("context is %d after one of %d was set, and was %d before", got, want, auto)
+	}
 }
 
+// Other loaded models must not shorten a model's context.
 func runAutoContextSharing(t *testing.T) {
 	models := []string{"llama3.2:1b", "llama3.2"}
 	ctx, client := autoContextClient(t, models...)
+	alone := make(map[string]int)
+	for _, model := range models {
+		alone[model] = checkAutoContext(ctx, t, client, autoContextRequest(model))
+		unloadModels(ctx, t, client)
+	}
 	for range 2 {
 		for _, model := range models {
-			checkAutoContext(ctx, t, client, autoContextRequest(model))
+			// Another GPU can have a little less memory than the best one.
+			if got := checkAutoContext(ctx, t, client, autoContextRequest(model)); got < alone[model]*9/10 {
+				t.Errorf("%s: context is %d after other models were loaded, and %d alone", model, got, alone[model])
+			}
 		}
 	}
 }
@@ -242,7 +257,11 @@ func runAutoContextEmbed(t *testing.T) {
 		if _, err := autoContextReply(ctx, client, req, func() {}); err != nil {
 			t.Fatalf("%s: %s", chatModel, err)
 		}
-		if _, others := findRunning(ctx, t, client, chatModel); len(others) != 1 {
+		m, others := findRunning(ctx, t, client, chatModel)
+		if m != nil && partlyOnCPU(m) {
+			return // too large for this GPU even on its own
+		}
+		if len(others) != 1 {
 			t.Errorf("loaded beside %s with a context of 4096: %v, want %s", chatModel, others, embedModel)
 		}
 	}

@@ -236,16 +236,15 @@ func TestSchedVisionContextFloor(t *testing.T) {
 		},
 	}
 
-	t.Run("automatic num_ctx is floored", func(t *testing.T) {
-		s := InitScheduler(ctx)
-		opts := api.DefaultOptions()
-		opts.NumCtx = 128
+	t.Run("automatic num_ctx gets the minimum", func(t *testing.T) {
+		for tools, want := range map[bool]int{false: 4096, true: 16384} {
+			s := InitScheduler(ctx)
+			s.getRunner(ctx, visionModel, api.DefaultOptions(), nil, true, false, nil, tools)
 
-		s.getRunner(ctx, visionModel, opts, nil, true, false, nil, false)
-
-		req := <-s.pendingReqCh
-		require.Equal(t, 2048, req.opts.NumCtx)
-		require.True(t, req.numCtxAuto)
+			req := <-s.pendingReqCh
+			require.Equal(t, want, req.opts.NumCtx)
+			require.True(t, req.numCtxAuto)
+		}
 	})
 
 	t.Run("explicit num_ctx is floored", func(t *testing.T) {
@@ -1457,6 +1456,7 @@ func TestSchedLlamaServerEvictsWhenVRAMInsufficient(t *testing.T) {
 			// The model's full context needs more than what's free.
 			scenario := newScenarioRequestWithContext(t, t.Context(), "model", 20<<30, nil, nil, 131072)
 			scenario.req.numCtxAuto = true
+			scenario.req.opts.NumCtx = minAutoContext
 			s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
 				require.True(t, config.FitContext)
 				require.Equal(t, 4096, opts.NumCtx)
@@ -1913,7 +1913,6 @@ func TestSchedLoadOOM(t *testing.T) {
 	}
 }
 
-// Integrated GPUs keep the default context, which is reduced if it runs out of memory.
 func TestSchedFirstLoadOOMHalvesContext(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), time.Second)
 	defer done()
@@ -1938,7 +1937,7 @@ func TestSchedFirstLoadOOMHalvesContext(t *testing.T) {
 	}
 
 	scenario := newScenarioRequestWithContext(t, ctx, "first-load-crashing-model", 1*format.GigaByte, nil, nil, 131072)
-	scenario.req.opts.NumCtx = 262144
+	scenario.req.opts.NumCtx = minAutoContext
 	scenario.req.numCtxAuto = true
 
 	s.pendingReqCh <- scenario.req
@@ -2030,12 +2029,16 @@ func TestSchedLoadNonOOMWithOtherModelsFailsFast(t *testing.T) {
 
 func TestSchedFitsContextByModelType(t *testing.T) {
 	for _, tt := range []struct {
-		name string
-		kv   gguftest.KV
+		name    string
+		kv      gguftest.KV
+		numGPU  int
+		wantFit bool
 	}{
-		{"text", nil},
-		{"embeddings", gguftest.KV{"llama.pooling_type": uint32(1)}},
-		{"decisions", gguftest.KV{"llama.decision.type": "clef"}},
+		{"text", nil, -1, true},
+		{"embeddings", gguftest.KV{"llama.pooling_type": uint32(1)}, -1, true},
+		{"decisions", gguftest.KV{"llama.decision.type": "clef"}, -1, true},
+		{"num_gpu keeps it on the CPU", nil, 0, true},
+		{"num_gpu keeps part of it on the CPU", nil, 1, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			kv := gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(32768), "llama.block_count": uint32(1)}
@@ -2045,39 +2048,75 @@ func TestSchedFitsContextByModelType(t *testing.T) {
 			scenario := newScenarioRequestWithContext(t, t.Context(), "model", format.GigaByte, nil, nil, 32768)
 			scenario.req.model.ModelPath = path
 			scenario.req.numCtxAuto = true
+			scenario.req.opts.NumCtx = minAutoContext
+			scenario.req.opts.NumGPU = tt.numGPU
+			gpus := getGpuFn(t.Context(), nil)
+			if tt.numGPU == 0 {
+				gpus = nil
+			}
 			var got llm.LlamaServerConfig
-			s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
 				got = config
+				require.Equal(t, 4096, opts.NumCtx)
 				return scenario.srv, nil
 			}
-			require.False(t, s.load(scenario.req, getSystemInfoFn(), getGpuFn(t.Context(), nil), false))
-			require.True(t, got.FitContext)
+			require.False(t, s.load(scenario.req, getSystemInfoFn(), gpus, false))
+			require.Equal(t, tt.wantFit, got.FitContext)
 		})
 	}
 }
 
-func TestSchedToolsNeedLargerContext(t *testing.T) {
-	m := &Model{ModelPath: "/tmp/model.gguf"}
+func TestSchedReusesLoadedContext(t *testing.T) {
+	const max = 131072
+	type loaded struct {
+		numCtx, min int // min is 0 if it wasn't automatic, or was halved
+		auto        bool
+	}
+	chat, tools := minAutoContext, minAutoContextTools
 	for _, tt := range []struct {
-		name                        string
-		minFitCtx, numCtx, trainCtx int
-		tools, wantReload           bool
+		name       string
+		loaded     loaded
+		request    int
+		auto       bool
+		wantReload bool
 	}{
-		{"chat", 4096, 6144, 131072, false, false},
-		{"tools", 4096, 6144, 131072, true, true},
-		{"already large enough", 4096, 20480, 131072, true, false},
-		{"model's maximum", 4096, 8192, 8192, true, false},
-		{"loaded for tools", 16384, 16384, 131072, true, false},
-		{"halved", 0, 8192, 131072, true, false},
+		{"auto, auto", loaded{22016, chat, true}, chat, true, false},
+		{"auto, auto with tools", loaded{22016, chat, true}, tools, true, false},
+		{"small auto, auto", loaded{6144, chat, true}, chat, true, false},
+		{"small auto, auto with tools", loaded{6144, chat, true}, tools, true, true},
+		{"small auto for tools, auto with tools", loaded{16384, tools, true}, tools, true, false},
+		{"halved auto, auto with tools", loaded{8192, 0, true}, tools, true, false},
+		{"explicit, auto", loaded{4096, 0, false}, chat, true, true},
+		{"explicit maximum, auto", loaded{max, 0, false}, chat, true, false},
+		{"auto, same explicit", loaded{22016, chat, true}, 22016, false, false},
+		{"auto, other explicit", loaded{22016, chat, true}, 4096, false, true},
+		{"explicit, same explicit", loaded{4096, 0, false}, 4096, false, false},
+		{"explicit, other explicit", loaded{4096, 0, false}, 8192, false, true},
+		{"explicit maximum, more explicit", loaded{max, 0, false}, 2 * max, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			m := &Model{ModelPath: "/tmp/model.gguf"}
 			opts := api.DefaultOptions()
-			opts.NumCtx = tt.numCtx
-			runner := &runnerRef{llama: &mockLlm{}, Options: &opts, numCtxAuto: true, minFitCtx: tt.minFitCtx, trainContext: tt.trainCtx, contextShift: true}
+			opts.NumCtx = tt.loaded.numCtx
+			runner := &runnerRef{llama: &mockLlm{}, Options: &opts, numCtxAuto: tt.loaded.auto, minNumCtx: tt.loaded.min, trainContext: max, contextShift: true}
 			runner.model.Store(m)
-			req := &LlmRequest{model: m, opts: api.DefaultOptions(), numCtxAuto: true, tools: tt.tools}
+			req := &LlmRequest{model: m, opts: api.DefaultOptions(), numCtxAuto: tt.auto}
+			req.opts.NumCtx = tt.request
 			require.Equal(t, tt.wantReload, runner.needsReload(t.Context(), req))
 		})
+	}
+}
+
+func TestSchedRefitsAfterPartialGPU(t *testing.T) {
+	m := &Model{ModelPath: "/tmp/model.gguf"}
+	opts := api.DefaultOptions()
+	opts.NumCtx, opts.NumGPU = minAutoContext, 5
+	runner := &runnerRef{llama: &mockLlm{}, Options: &opts, numCtxAuto: true, minNumCtx: minAutoContext, partialGPU: true, trainContext: 131072, contextShift: true}
+	runner.model.Store(m)
+	for numGPU, wantReload := range map[int]bool{5: false, -1: true} {
+		req := &LlmRequest{model: m, opts: api.DefaultOptions(), numCtxAuto: true}
+		req.opts.NumCtx, req.opts.NumGPU = minAutoContext, numGPU
+		require.Equal(t, wantReload, runner.needsReload(t.Context(), req), "num_gpu %d", numGPU)
 	}
 }
 

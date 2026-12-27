@@ -560,8 +560,8 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	if launch.opts.NumGPU > 0 {
 		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
 	} else if launch.opts.NumGPU == 0 {
-		// Explicit 0 means CPU only
-		params = append(params, "-ngl", "0")
+		// Explicit 0 means CPU only. Without a device, fit counts the RAM instead.
+		params = append(params, "-ngl", "0", "--device", "none")
 	}
 	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
 
