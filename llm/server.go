@@ -74,6 +74,7 @@ type LlamaServer interface {
 	GetPort() int
 	GetDeviceInfos(ctx context.Context) []ml.DeviceInfo
 	HasExited() bool
+	// ContextLength is the context each request gets, also with parallel requests.
 	ContextLength() int
 }
 

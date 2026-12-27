@@ -150,7 +150,7 @@ type llamaServerRunner struct {
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
 	requireFull        bool   // stop loading when doesNotFit is set
 	doesNotFit         atomic.Bool
-	fittedCtx          atomic.Int64 // context llama-server is loading with, parsed from its logs
+	contextPerSlot     atomic.Int64 // context each parallel request gets, parsed from the logs while loading
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
@@ -520,6 +520,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	if launch.config.FitContext {
 		params = append(params, "--fit-ctx", strconv.Itoa(launch.opts.NumCtx))
 	} else {
+		// llama-server splits this between the parallel requests.
 		params = append(params, "-c", strconv.Itoa(launch.opts.NumCtx*launch.numParallel))
 	}
 	// The questions of a decision request share their prompt only while they
@@ -1255,7 +1256,7 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 
 	if err := s.WaitUntilRunning(ctx); err != nil {
 		if s.launch.config.FitContext {
-			s.options.NumCtx = int(s.fittedCtx.Load())
+			s.options.NumCtx = int(s.contextPerSlot.Load())
 		}
 		retried, retryErr := s.retryWithMMProjCPUOffload(err)
 		if retryErr != nil {
@@ -1380,7 +1381,7 @@ func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	s.totalLayers = s.launch.modelLayers
 	s.gpuLayers, s.gpuLayerOverflow = 0, 0
 	s.doesNotFit.Store(false)
-	s.fittedCtx.Store(int64(s.metadata.KV().ContextLength()))
+	s.contextPerSlot.Store(int64(s.metadata.KV().ContextLength()))
 	s.vramByDevice = nil
 	s.systemFreeAtLoad = make(map[string]uint64)
 	s.status.SetLastError("")
@@ -3229,7 +3230,7 @@ var bufferSizeRegex = regexp.MustCompile(`^[^:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
-	fitContextRegex           = regexp.MustCompile(`context size reduced from \d+ to (\d+)`)
+	fitContextRegex           = regexp.MustCompile(`context size reduced from (\d+) to (\d+)`)
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
 )
 
@@ -3352,9 +3353,13 @@ func (w *memoryParsingWriter) parsePlacementLocked(line string) {
 	if strings.Contains(line, "cannot meet free memory target") {
 		s.doesNotFit.Store(true)
 	}
+	// These are totals for all slots, which start from the model's maximum for each
+	// slot, or once if they share a cache.
 	if m := fitContextRegex.FindStringSubmatch(line); m != nil {
-		if numCtx, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-			s.fittedCtx.Store(numCtx)
+		full, fullErr := strconv.ParseInt(m[1], 10, 64)
+		fitted, fittedErr := strconv.ParseInt(m[2], 10, 64)
+		if perSlot := int64(s.metadata.KV().ContextLength()); fullErr == nil && fittedErr == nil && perSlot > 0 {
+			s.contextPerSlot.Store(fitted / max(1, full/perSlot))
 		}
 	}
 	if m := fitOverflowingLayersRegex.FindStringSubmatch(line); m != nil {

@@ -4790,6 +4790,8 @@ func TestLoadFailureReportsAttemptedContext(t *testing.T) {
 		want      int
 	}{
 		{"reduced", "common_params_fit_impl: context size reduced from 131072 to 58368 -> need 8192 MiB less memory in total\n", 58368},
+		{"reduced for 2 slots", "common_params_fit_impl: context size reduced from 262144 to 58368 -> need 8192 MiB less memory in total\n", 29184},
+		{"reduced for 4 slots", "common_params_fit_impl: context size reduced from 524288 to 90112 -> need 8192 MiB less memory in total\n", 22528},
 		{"full context fits", "common_params_fit_impl: will leave 2048 >= 1024 MiB of free device memory, no changes needed\n", 131072},
 		{"reworded", "fit: shrank context to 58368\n", 131072}, // halving starts higher, so it takes more tries
 	} {
